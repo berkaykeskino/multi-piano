@@ -1,8 +1,6 @@
 """Textual TUI for Multi-Piano: lobby browser and piano screen."""
-import os
 import time
 import threading
-from typing import Optional
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -12,7 +10,7 @@ from textual.screen import Screen
 from textual.widgets import Button, Footer, Header, Input, Label, ListItem, ListView, Static
 from textual import events
 
-from audio import AudioEngine, JitterBuffer
+from audio import AudioEngine, NoteScheduler, PLAYOUT_DELAY
 from network import NetworkManager
 
 # ── Key ↔ note mapping ──────────────────────────────────────────────────────
@@ -37,52 +35,65 @@ def _esc(key: str) -> str:
 
 
 def _render_piano(pressed: set[int]) -> str:
-    """Return a multi-line ASCII piano string with pressed keys highlighted."""
-    col_w = 7
+    """Return a multi-line ASCII piano with pressed keys highlighted.
 
-    # Black-key top row aligned over white-key columns.
-    # black_at_white: white-key column index → (note_id, keyboard_key)
-    black_at_white = {0: (1, 'w'), 1: (3, 'e'), 3: (6, 't'), 4: (8, 'y'), 5: (10, 'u')}
+    Layout (65 chars wide):
+    ┌─────┬───┬───┬───┬─────┬─────┬───┬───┬───┬───┬───┬─────┬───────┐
+    │     │   │   │   │     │     │   │   │   │   │   │     │       │
+    │     │   │   │   │     │     │   │   │   │   │   │     │       │
+    │     │[w]│   │[e]│     │     │[t]│   │[y]│   │[u]│     │       │
+    │     └─┬─┘   └─┬─┘     │     └─┬─┘   └─┬─┘   └─┬─┘     │       │
+    │  [a]  │  [s]  │  [d]  │  [f]  │  [g]  │  [h]  │  [j]  │  [k]  │
+    │  C4   │  D4   │  E4   │  F4   │  G4   │  A4   │  B4   │  C5   │
+    └───────┴───────┴───────┴───────┴───────┴───────┴───────┴───────┘
+    """
+    # ── Black-key section (rows 0–4) ──────────────────────────────────────
+    # The 65-char rows 0–3 consist of 13 content segments separated by 14 dividers.
+    # Segment content widths: [5,3,3,3,5, 5,3,3,3,3,3, 5, 7]
+    # Segments 1,3,6,8,10 are the interiors of the five black keys.
+    BK_SEG_MAP = {1: (1, 'w'), 3: (3, 'e'), 6: (6, 't'), 8: (8, 'y'), 10: (10, 'u')}
+    BK_WIDTHS  = [5, 3, 3, 3, 5, 5, 3, 3, 3, 3, 3, 5, 7]
 
-    top_line = ''
-    for wi in range(8):
-        if wi in black_at_white:
-            nid, key = black_at_white[wi]
-            cell = _esc(key).center(4)
-            if nid in pressed:
-                top_line += '   ' + f'[reverse]{cell}[/reverse]' + '  '
-            else:
-                top_line += '   ' + cell + '  '
-        else:
-            top_line += '       '
+    body_segs  = [' ' * w for w in BK_WIDTHS]
+    label_segs = list(body_segs)
+    for idx, (_, k) in BK_SEG_MAP.items():
+        label_segs[idx] = _esc(k)   # '\[x]' = 4 Python chars, renders as '[x]' = 3 visible
 
-    white_row = ''
-    for nid, key in WHITE_KEYS:
-        # 2 spaces + escaped key (3 visible) + 2 spaces = 7 visible chars = col_w
-        cell = f'  {_esc(key)}  '
-        if nid in pressed:
-            white_row += f'│[reverse]{cell}[/reverse]'
-        else:
-            white_row += f'│{cell}'
-    white_row += '│'
+    def _bk_seg(i, content):
+        if i in BK_SEG_MAP and BK_SEG_MAP[i][0] in pressed:
+            return f'[reverse]{content}[/reverse]'
+        return content
 
-    note_row = ''
-    for nid, key in WHITE_KEYS:
-        cell = NOTE_LABELS[nid].center(col_w)
-        if nid in pressed:
-            note_row += f'│[reverse]{cell}[/reverse]'
-        else:
-            note_row += f'│{cell}'
-    note_row += '│'
+    def _bk_row(segs, left='│', sep='│', right='│'):
+        parts = [left]
+        for i, s in enumerate(segs):
+            parts.append(_bk_seg(i, s))
+            parts.append(right if i == len(segs) - 1 else sep)
+        return ''.join(parts)
 
-    inner = '─' * (8 * (col_w + 1) - 1)
-    return (
-        f'{top_line}\n'
-        f'┌{inner}┐\n'
-        f'{white_row}\n'
-        f'{note_row}\n'
-        f'└{inner}┘'
-    )
+    # ── White-key section (rows 5–7) ──────────────────────────────────────
+    # 8 segments of 7 visible chars each, separated by │.
+    # '  ' + _esc(k) + '  '  →  8 Python chars, 7 visible  (2 + [x] + 2)
+    key_cells  = ['  ' + _esc(k) + '  ' for _, k in WHITE_KEYS]
+    note_cells = [NOTE_LABELS[nid].center(7) for nid, _ in WHITE_KEYS]
+
+    def _wk_row(cells):
+        parts = []
+        for (nid, _), cell in zip(WHITE_KEYS, cells):
+            parts.append(f'│[reverse]{cell}[/reverse]' if nid in pressed else f'│{cell}')
+        parts.append('│')
+        return ''.join(parts)
+
+    return '\n'.join([
+        _bk_row(['─' * w for w in BK_WIDTHS], left='┌', sep='┬', right='┐'),
+        _bk_row(body_segs),
+        _bk_row(body_segs),
+        _bk_row(label_segs),
+        '│     └─┬─┘   └─┬─┘     │     └─┬─┘   └─┬─┘   └─┬─┘     │       │',
+        _wk_row(key_cells),
+        _wk_row(note_cells),
+        '└───────┴───────┴───────┴───────┴───────┴───────┴───────┴───────┘',
+    ])
 
 
 # ═══════════════════════════════════════════════════════════════════════════ #
@@ -320,7 +331,7 @@ class PianoScreen(Screen):
         app.network.on_state_update = self._on_state_update
         app.network.on_note_received = self._on_note_received
         app.network.on_disconnected = self._on_disconnected
-        app.jitter.start()
+        app.scheduler.start()
         # Initial render
         self._refresh_piano()
         # Show current players (host has them already)
@@ -346,7 +357,9 @@ class PianoScreen(Screen):
     def _on_note_received(self, note_id: int, action: int, velocity: int,
                           seq: int, ts: float, sender_ip: str) -> None:
         app: MultiPianoApp = self.app  # type: ignore
-        app.jitter.push(seq, ts, note_id, action, velocity)
+        offset = app.network.get_clock_offset(sender_ip)
+        local_play_at = ts - offset
+        app.scheduler.push(seq, local_play_at, note_id, action, velocity, sender_ip)
         if action == 1:
             self.app.call_from_thread(self._flash_remote_key, note_id)
 
@@ -384,8 +397,11 @@ class PianoScreen(Screen):
             return
 
         app: MultiPianoApp = self.app  # type: ignore
-        app.audio.play_note(note_id, 100)
-        app.network.broadcast_note(note_id, 1, 100)
+        play_at = time.time() + PLAYOUT_DELAY
+        t_play = threading.Timer(PLAYOUT_DELAY, app.audio.play_note, args=[note_id, 100])
+        t_play.daemon = True
+        t_play.start()
+        app.network.broadcast_note(note_id, 1, play_at, 100)
 
         self._held_keys.add(note_id)
         self._refresh_piano()
@@ -400,8 +416,11 @@ class PianoScreen(Screen):
 
     def _auto_release(self, note_id: int) -> None:
         app: MultiPianoApp = self.app  # type: ignore
-        app.audio.stop_note(note_id)
-        app.network.broadcast_note(note_id, 0, 0)
+        play_at = time.time() + PLAYOUT_DELAY
+        t_stop = threading.Timer(PLAYOUT_DELAY, app.audio.stop_note, args=[note_id])
+        t_stop.daemon = True
+        t_stop.start()
+        app.network.broadcast_note(note_id, 0, play_at, 0)
         self.app.call_from_thread(self._release_key_ui, note_id)
 
     def _release_key_ui(self, note_id: int) -> None:
@@ -414,7 +433,7 @@ class PianoScreen(Screen):
     def action_leave(self) -> None:
         app: MultiPianoApp = self.app  # type: ignore
         app.audio.stop_all()
-        app.jitter.stop()
+        app.scheduler.stop()
         app.network.stop()
         # Re-init network for a fresh lobby session
         app.network = NetworkManager(app.network.player_name)
@@ -444,7 +463,7 @@ class MultiPianoApp(App):
         super().__init__()
         self.audio = AudioEngine(sounds_dir)
         self.network = NetworkManager(player_name='Player')
-        self.jitter = JitterBuffer(self.audio)
+        self.scheduler = NoteScheduler(self.audio)
 
     def on_mount(self) -> None:
         self.audio.init()
@@ -454,4 +473,4 @@ class MultiPianoApp(App):
     def on_unmount(self) -> None:
         self.audio.quit()
         self.network.stop()
-        self.jitter.stop()
+        self.scheduler.stop()
